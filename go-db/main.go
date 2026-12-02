@@ -2,87 +2,87 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
-	"os"
 	"time"
 
-	// 注意这里需要引入两个包：
-	// 1. pgx/v5        -> 提供 pgx.ErrNoRows 等核心定义
-	// 2. pgx/v5/pgxpool -> 提供连接池 pgxpool.Pool
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+// Order 字段通过 db:"..." tag 与 SQL 返回的列名绑定
+type Order struct {
+	ID     int64  `db:"id"`
+	Status string `db:"status"`
+}
+
 func main() {
-	// 1. 解析连接串并配置连接池参数
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		log.Fatal("请设置 DATABASE_URL 环境变量")
-	}
-	cfg, err := pgxpool.ParseConfig(dsn)
-	if err != nil {
-		log.Fatalf("解析配置失败: %v", err)
-	}
+	dsn := "postgres://postgres:your_password@localhost:5432/postgres?sslmode=disable"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	cfg.MaxConns = 10
-	cfg.MinConns = 2
-	cfg.MaxConnLifetime = 30 * time.Minute
-	cfg.MaxConnIdleTime = 5 * time.Minute
-
-	// 2. 创建连接池（建池本身也要给超时，防止数据库没启动时一直卡死）
-	initCtx, initCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer initCancel()
-
-	pool, err := pgxpool.NewWithConfig(initCtx, cfg)
+	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		log.Fatalf("创建连接池失败: %v", err)
 	}
 	defer pool.Close()
 
-	// 3. 验证连通性
-	if err := pool.Ping(initCtx); err != nil {
-		log.Fatalf("Ping 失败: %v", err)
-	}
-	fmt.Println("pgxpool 连接成功！")
+	// 实验 1：正常用 RowToStructByName 扫描多行到 []Order
+	listOrdersStrict(pool, 5)
 
-	// 4. 用 pool.QueryRow 查单条记录（演示正常命中 + 查无记录）
-	queryOrderStatus(pool, 1)      // 假设 id=1 存在
-	queryOrderStatus(pool, 999999) // 假设 id=999999 不存在，触发 pgx.ErrNoRows
-
-	// 5. 观察连接池状态（可以看到 MinConns 预热出来的空闲连接）
-	stat := pool.Stat()
-	fmt.Printf("连接池状态 -> 总连接数: %d, 空闲连接: %d, 使用中: %d\n",
-		stat.TotalConns(), stat.IdleConns(), stat.AcquiredConns())
+	// 实验 2：SQL 多查了一列 extra_col，对比严格模式 vs Lax 宽松模式
+	compareStrictAndLax(pool)
 }
 
-func queryOrderStatus(pool *pgxpool.Pool, orderID int64) {
-	// 每次查询单独派生一个超时 context
+func listOrdersStrict(pool *pgxpool.Pool, limit int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	// 准备接收结果的变量（注意：如果列可能为 NULL，要用 *string 指针接收）
-	var (
-		id     int64
-		status string
-	)
-
-	// QueryRow 不会直接返回 error，错误延迟到调用 .Scan(...) 时返回
-	err := pool.QueryRow(
-		ctx,
-		"SELECT id, status FROM orders WHERE id = $1",
-		orderID,
-	).Scan(&id, &status) // 必须传指针 &id, &status，且个数与 SELECT 列数一一对应
-
+	// 注意：即使把 status 写在 id 前面，RowToStructByName 也能按列名准确映射
+	rows, err := pool.Query(ctx, "SELECT status, id FROM orders ORDER BY id LIMIT $1", limit)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			fmt.Printf("订单 id=%d 不存在（命中 pgx.ErrNoRows）\n", orderID)
-			return
-		}
-		fmt.Printf("查询订单 id=%d 失败: %v\n", orderID, err)
+		fmt.Printf("[实验1] 查询失败: %v\n", err)
 		return
 	}
 
-	fmt.Printf("查到订单 -> id=%d, status=%s\n", id, status)
+	// CollectRows 内部会自动遍历、自动 rows.Close()、自动检查 rows.Err()
+	orders, err := pgx.CollectRows(rows, pgx.RowToStructByName[Order])
+	if err != nil {
+		fmt.Printf("[实验1] 扫描失败: %v\n", err)
+		return
+	}
+
+	fmt.Printf("[实验1] 成功扫出 %d 条订单:\n", len(orders))
+	for _, o := range orders {
+		fmt.Printf("  %+v\n", o)
+	}
+}
+
+func compareStrictAndLax(pool *pgxpool.Pool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	sqlWithExtra := "SELECT id, status, 1 AS extra_col FROM orders ORDER BY id LIMIT 2"
+
+	// 2A：严格模式（RowToStructByName）遇到结构体里没有的列会报错
+	rows1, err := pool.Query(ctx, sqlWithExtra)
+	if err != nil {
+		fmt.Printf("[实验2A] 查询失败: %v\n", err)
+		return
+	}
+	_, err = pgx.CollectRows(rows1, pgx.RowToStructByName[Order])
+	fmt.Printf("[实验2A - 严格模式] 预期报错: %v\n", err)
+
+	// 2B：宽松模式（RowToStructByNameLax）会自动忽略结构体里不存在的多余列
+	rows2, err := pool.Query(ctx, sqlWithExtra)
+	if err != nil {
+		fmt.Printf("[实验2B] 查询失败: %v\n", err)
+		return
+	}
+	orders, err := pgx.CollectRows(rows2, pgx.RowToStructByNameLax[Order])
+	if err != nil {
+		fmt.Printf("[实验2B] 扫描失败: %v\n", err)
+		return
+	}
+	fmt.Printf("[实验2B - 宽松模式] 忽略多余列并成功扫出 %d 条: %+v\n", len(orders), orders)
 }
